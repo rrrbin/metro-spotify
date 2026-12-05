@@ -105,6 +105,11 @@ class MusicStore {
   }
 
   setSelectedDeviceId(deviceId) {
+    // A missing id must not overwrite a known player id
+    if (deviceId === null && this.selectedDeviceId) {
+      console.log('Ignoring null device id, keeping', this.selectedDeviceId);
+      return;
+    }
     this.selectedDeviceId = deviceId;
   }
 
@@ -1000,7 +1005,7 @@ class MusicStore {
     if (this.pollingInterval) return;
     
     // Poll every 1 second for smooth seekbar updates
-    const pollingInterval = 1000; // 1 second
+    const pollingInterval = 10000; // 10 seconds (Spotify Dev Mode quota)
     
     this.pollingInterval = setInterval(() => {
       if (this.spotifyApi && this.rateLimitBackoff === 0) {
