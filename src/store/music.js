@@ -1,4 +1,4 @@
-import { writable } from 'svelte/store';
+import { writable, get } from 'svelte/store';
 import { mediaServiceBridge } from '../lib/media-service.js';
 import { getPlayerId } from '../lib/browser.js';
 
@@ -12,6 +12,13 @@ class MusicStore {
     this.currentIndex = writable(-1);
     this.spotifyApi = null;
     this.selectedDeviceId = null;
+    // Output device: null means the in-app Metro Spotify player on this phone.
+    // Otherwise the id of another Spotify Connect device the user picked (or
+    // that the account is actively playing on).
+    this.remoteDeviceId = null;
+    this.outputDevice = writable(null); // {id, name, type} of the external device, or null
+    this.outputDevices = writable([]); // devices listed in the picker
+    this.deviceSyncPausedUntil = 0;
     this.serviceType = writable(null);
     this.userNavigatedAway = false; // Flag to prevent polling from restoring track
     this.isBuffering = writable(false); // Flag to track when track is loading/buffering
@@ -106,26 +113,16 @@ class MusicStore {
       throw new Error('Spotify API not initialized');
     }
 
+    // An external output device is selected: nothing to check on the phone
+    if (this.remoteDeviceId) {
+      return true;
+    }
+
     // Log current state
     console.log('🔍 ensureMetroSpotifyDevice called');
     console.log('📱 Current selectedDeviceId in music store:', this.selectedDeviceId);
     console.log('🎵 window.spotifyPlayer exists:', typeof window !== 'undefined' && !!window.spotifyPlayer);
 
-    // Get all devices and log them
-    try {
-      const devices = await this.spotifyApi.getMyDevices();
-      const availableDevices = devices.devices || [];
-      console.log('📋 ALL AVAILABLE DEVICES:', JSON.stringify(availableDevices.map(d => ({
-        id: d.id,
-        name: d.name,
-        type: d.type,
-        is_active: d.is_active,
-        volume: d.volume_percent,
-        is_restricted: d.is_restricted
-      })), null, 2));
-    } catch (error) {
-      console.error('Error fetching devices for logging:', error);
-    }
 
     // CRITICAL: If we already have a device ID set (from ready event), use it directly
     // The device_id from the 'ready' event IS the Metro Spotify web player
@@ -133,23 +130,6 @@ class MusicStore {
     if (this.selectedDeviceId) {
       console.log('✅ Using Metro Spotify device ID from ready event:', this.selectedDeviceId);
       
-      // Verify it exists in device list and log info
-      try {
-        const devices = await this.spotifyApi.getMyDevices();
-        const device = devices.devices?.find(d => d.id === this.selectedDeviceId);
-        if (device) {
-          console.log('✅ Device ID verified in device list:', {
-            id: device.id,
-            name: device.name,
-            type: device.type,
-            is_active: device.is_active
-          });
-        } else {
-          console.warn('⚠️ Device ID not found in device list, but using it anyway (from ready event)');
-        }
-      } catch (error) {
-        console.error('Error verifying device:', error);
-      }
       
       return true;
     }
@@ -234,6 +214,154 @@ class MusicStore {
     throw new Error('Metro Spotify device not found after multiple attempts. Please ensure the web player is connected and try again.');
   }
 
+  // Where playback commands go: the external device if one is selected,
+  // otherwise the in-app Metro Spotify player.
+  get targetDeviceId() {
+    return this.remoteDeviceId || this.selectedDeviceId;
+  }
+
+  // Lists the account's Spotify Connect devices (one API request). Call it when
+  // the user opens the device picker, not on a timer.
+  async loadOutputDevices() {
+    if (!this.spotifyApi) {
+      throw new Error('Spotify API not initialized');
+    }
+    const response = await this.spotifyApi.getMyDevices();
+    const devices = [];
+
+    if (this.selectedDeviceId) {
+      devices.push({
+        id: this.selectedDeviceId,
+        name: 'This phone',
+        type: 'Smartphone',
+        isThisPlayer: true,
+        isCurrent: !this.remoteDeviceId,
+        isRestricted: false
+      });
+    }
+
+    for (const d of response.devices || []) {
+      // Other "Metro Spotify (...)" entries are this app's own players
+      // (this phone or stale sessions), so they are not offered as outputs.
+      if ((d.name || '').startsWith('Metro Spotify')) continue;
+      devices.push({
+        id: d.id,
+        name: d.name,
+        type: d.type,
+        isThisPlayer: false,
+        isCurrent: d.id === this.remoteDeviceId,
+        isRestricted: !!d.is_restricted
+      });
+    }
+
+    this.outputDevices.set(devices);
+    return devices;
+  }
+
+  // Moves playback to the chosen device. Throws (after restoring the previous
+  // selection) when Spotify refuses the transfer.
+  async selectOutputDevice(device) {
+    if (!this.spotifyApi) {
+      throw new Error('Spotify API not initialized');
+    }
+    const targetId = device.isThisPlayer ? this.selectedDeviceId : device.id;
+    if (!targetId) {
+      throw new Error('Metro Spotify device not available');
+    }
+
+    // Browsers only let the in-app player start audio after a user gesture, and
+    // this runs straight from the tap on the picker row
+    if (device.isThisPlayer && typeof window !== 'undefined' && window.spotifyPlayer?.activateElement) {
+      try {
+        window.spotifyPlayer.activateElement();
+      } catch (e) {
+        // not critical
+      }
+    }
+
+    const previousRemoteId = this.remoteDeviceId;
+    const previousDevice = get(this.outputDevice);
+    const wasPlaying = this.getCurrentState().isPlaying;
+
+    // Ignore the device reported by polling while the transfer settles
+    this.deviceSyncPausedUntil = Date.now() + 5000;
+    this.remoteDeviceId = device.isThisPlayer ? null : device.id;
+    this.outputDevice.set(
+      device.isThisPlayer ? null : { id: device.id, name: device.name, type: device.type }
+    );
+
+    // A device that has been idle (or the in-app player right after playback moved
+    // away from it) can answer 404 at first, so retry a few times before giving up.
+    const maxAttempts = 4;
+    let transferError = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        await this.spotifyApi.transferMyPlayback([targetId], { play: wasPlaying });
+        transferError = null;
+        break;
+      } catch (error) {
+        transferError = error;
+        if (!error || error.status !== 404 || attempt === maxAttempts) break;
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+      }
+    }
+
+    // Spotify answers a transfer with 500 when the account's current device is in a
+    // broken state (for example a dormant official app). Starting the current track
+    // on the target directly does not depend on that state, so try that instead.
+    if (transferError && transferError.status >= 500) {
+      const state = this.getCurrentState();
+      const track = state.currentTrack;
+      if (track && track.uri) {
+        try {
+          await this.spotifyApi.play({
+            device_id: targetId,
+            uris: [track.uri],
+            position_ms: Math.round((state.playbackProgress?.currentTime || 0) * 1000)
+          });
+          if (!wasPlaying) {
+            await this.spotifyApi.pause({ device_id: targetId }).catch(() => {});
+          }
+          transferError = null;
+        } catch (fallbackError) {
+          console.error('Fallback play on target device failed:', fallbackError);
+        }
+      }
+    }
+
+    if (transferError) {
+      this.remoteDeviceId = previousRemoteId;
+      this.outputDevice.set(previousDevice);
+      this.deviceSyncPausedUntil = 0;
+      throw transferError;
+    }
+
+    // Keep ignoring the polled device while the transfer settles
+    this.deviceSyncPausedUntil = Date.now() + 4000;
+
+    // Refresh soon so the UI reflects the new device
+    setTimeout(() => {
+      this.updateCurrentTrack().catch(() => {});
+    }, 1500);
+  }
+
+  // Keep the controls pointed at the device that is really playing (for example
+  // after the output was switched in the official Spotify app).
+  _syncOutputDevice(device) {
+    if (Date.now() < this.deviceSyncPausedUntil) return;
+    if (!device || !device.id || device.is_restricted) return;
+
+    if (device.id === this.selectedDeviceId) {
+      if (this.remoteDeviceId) {
+        this.remoteDeviceId = null;
+        this.outputDevice.set(null);
+      }
+    } else if (this.remoteDeviceId !== device.id) {
+      this.remoteDeviceId = device.id;
+      this.outputDevice.set({ id: device.id, name: device.name, type: device.type });
+    }
+  }
+
   // Fisher-Yates shuffle algorithm
   _shuffleArray(array) {
     const shuffled = [...array];
@@ -312,7 +440,7 @@ class MusicStore {
     // ABSOLUTELY ensure we're using Metro Spotify device before playing
     await this.ensureMetroSpotifyDevice();
 
-    if (!this.selectedDeviceId) {
+    if (!this.targetDeviceId) {
       throw new Error('Metro Spotify device not available');
     }
 
@@ -362,10 +490,10 @@ class MusicStore {
         const urisToPlay = urisToSend.slice(0, MAX_URIS_PER_REQUEST);
         
         // Play the selected track and first batch of tracks
-        console.log('🔵 playTrack: Calling spotifyApi.play() with URIs:', { urisCount: urisToPlay.length, firstUri: urisToPlay[0], deviceId: this.selectedDeviceId });
+        console.log('🔵 playTrack: Calling spotifyApi.play() with URIs:', { urisCount: urisToPlay.length, firstUri: urisToPlay[0], deviceId: this.targetDeviceId });
         try {
           await this.spotifyApi.play({
-            device_id: this.selectedDeviceId,
+            device_id: this.targetDeviceId,
             uris: urisToPlay
           });
           console.log('✅ playTrack: spotifyApi.play() completed successfully');
@@ -387,10 +515,10 @@ class MusicStore {
         }
         
         // If no list provided, just play the single track
-        console.log('🔵 playTrack: Calling spotifyApi.play() with single track:', { trackUri: track.uri, deviceId: this.selectedDeviceId });
+        console.log('🔵 playTrack: Calling spotifyApi.play() with single track:', { trackUri: track.uri, deviceId: this.targetDeviceId });
         try {
           await this.spotifyApi.play({
-            device_id: this.selectedDeviceId,
+            device_id: this.targetDeviceId,
             uris: [track.uri]
           });
           console.log('✅ playTrack: spotifyApi.play() (single track) completed successfully');
@@ -416,11 +544,11 @@ class MusicStore {
       setTimeout(async () => {
         try {
           // Ensure device is still set
-          if (!this.selectedDeviceId) {
+          if (!this.targetDeviceId) {
             await this.ensureMetroSpotifyDevice();
           }
           
-          if (!this.selectedDeviceId) {
+          if (!this.targetDeviceId) {
             console.warn('Cannot apply shuffle/repeat preferences: No device available');
             return;
           }
@@ -433,7 +561,7 @@ class MusicStore {
             if (savedRepeat !== currentRepeat) {
               console.log('🔄 Applying saved repeat preference:', savedRepeat);
               const spotifyRepeatState = savedRepeat === 'one' ? 'track' : savedRepeat === 'all' ? 'context' : 'off';
-              await this.spotifyApi.setRepeat(spotifyRepeatState, { device_id: this.selectedDeviceId });
+              await this.spotifyApi.setRepeat(spotifyRepeatState, { device_id: this.targetDeviceId });
               this.repeat.set(savedRepeat);
               // Set flag to prevent polling from overriding this for a few seconds
               this.justAppliedPreferences = true;
@@ -476,7 +604,7 @@ class MusicStore {
     }
 
     // Validate device_id early
-    if (!this.selectedDeviceId) {
+    if (!this.targetDeviceId) {
       console.error('No device selected');
       return;
     }
@@ -517,9 +645,9 @@ class MusicStore {
     try {
       // Perform the action directly - no need to check state again
       if (shouldPlay) {
-        await this.spotifyApi.play({ device_id: this.selectedDeviceId });
+        await this.spotifyApi.play({ device_id: this.targetDeviceId });
       } else {
-        await this.spotifyApi.pause({ device_id: this.selectedDeviceId });
+        await this.spotifyApi.pause({ device_id: this.targetDeviceId });
       }
       
       // Update track state after a short delay to sync with API
@@ -582,11 +710,11 @@ class MusicStore {
     console.log('🔵 playNext: Ensuring Metro Spotify device...');
     await this.ensureMetroSpotifyDevice();
 
-    if (!this.selectedDeviceId) {
+    if (!this.targetDeviceId) {
       console.error('❌ playNext: No device selected');
       return;
     }
-    console.log('✅ playNext: Device available:', this.selectedDeviceId);
+    console.log('✅ playNext: Device available:', this.targetDeviceId);
 
     // Set buffering state when skipping
     console.log('🔵 playNext: Setting buffering state to true');
@@ -607,7 +735,7 @@ class MusicStore {
         // Play the next track from our queue
         console.log('🔵 playNext: Calling spotifyApi.play()...');
         await this.spotifyApi.play({
-          device_id: this.selectedDeviceId,
+          device_id: this.targetDeviceId,
           uris: [nextTrack.uri]
         });
         console.log('✅ playNext: spotifyApi.play() completed successfully');
@@ -628,7 +756,7 @@ class MusicStore {
       } else {
         // Fallback to Spotify's skip if no queue
         console.log('🔵 playNext: No queue or at end, using Spotify skipToNext');
-        await this.spotifyApi.skipToNext({ device_id: this.selectedDeviceId });
+        await this.spotifyApi.skipToNext({ device_id: this.targetDeviceId });
         await this.updateCurrentTrack();
       }
     } catch (error) {
@@ -650,11 +778,11 @@ class MusicStore {
     console.log('🔵 playPrevious: Ensuring Metro Spotify device...');
     await this.ensureMetroSpotifyDevice();
 
-    if (!this.selectedDeviceId) {
+    if (!this.targetDeviceId) {
       console.error('❌ playPrevious: No device selected');
       return;
     }
-    console.log('✅ playPrevious: Device available:', this.selectedDeviceId);
+    console.log('✅ playPrevious: Device available:', this.targetDeviceId);
 
     // Set buffering state when skipping
     console.log('🔵 playPrevious: Setting buffering state to true');
@@ -675,7 +803,7 @@ class MusicStore {
         // Play the previous track from our queue
         console.log('🔵 playPrevious: Calling spotifyApi.play()...');
         await this.spotifyApi.play({
-          device_id: this.selectedDeviceId,
+          device_id: this.targetDeviceId,
           uris: [prevTrack.uri]
         });
         console.log('✅ playPrevious: spotifyApi.play() completed successfully');
@@ -696,7 +824,7 @@ class MusicStore {
       } else {
         // Fallback to Spotify's skip if no queue
         console.log('🔵 playPrevious: No queue or at start, using Spotify skipToPrevious');
-        await this.spotifyApi.skipToPrevious({ device_id: this.selectedDeviceId });
+        await this.spotifyApi.skipToPrevious({ device_id: this.targetDeviceId });
         await this.updateCurrentTrack();
       }
     } catch (error) {
@@ -739,6 +867,11 @@ class MusicStore {
       // Reset error counter on success
       this.consecutiveErrors = 0;
       this.rateLimitBackoff = 0;
+
+      // Follow the device the account is really playing on
+      if (state && state.device) {
+        this._syncOutputDevice(state.device);
+      }
       
       if (state.item) {
         const track = {
@@ -794,13 +927,13 @@ class MusicStore {
               // Restore saved repeat preference
               setTimeout(async () => {
                 try {
-                  if (!this.selectedDeviceId) {
+                  if (!this.targetDeviceId) {
                     await this.ensureMetroSpotifyDevice();
                   }
-                  if (this.selectedDeviceId) {
+                  if (this.targetDeviceId) {
                     console.log('🔄 Restoring saved repeat preference:', savedRepeat);
                     const spotifyRepeatState = savedRepeat === 'one' ? 'track' : savedRepeat === 'all' ? 'context' : 'off';
-                    await this.spotifyApi.setRepeat(spotifyRepeatState, { device_id: this.selectedDeviceId });
+                    await this.spotifyApi.setRepeat(spotifyRepeatState, { device_id: this.targetDeviceId });
                     this.repeat.set(savedRepeat);
                   }
                 } catch (error) {
@@ -975,7 +1108,7 @@ class MusicStore {
       // Ensure device is set
       await this.ensureMetroSpotifyDevice();
       
-      if (!this.selectedDeviceId) {
+      if (!this.targetDeviceId) {
         console.error('Cannot toggle shuffle: No device selected');
         this.isTogglingShuffle = false;
         return;
@@ -985,7 +1118,7 @@ class MusicStore {
       const currentShuffle = state.shuffle;
       const newShuffleState = !currentShuffle;
       
-      console.log('🔄 Toggling shuffle:', { from: currentShuffle, to: newShuffleState, deviceId: this.selectedDeviceId });
+      console.log('🔄 Toggling shuffle:', { from: currentShuffle, to: newShuffleState, deviceId: this.targetDeviceId });
       
       // Update shuffle state first (this will save to localStorage via subscription)
       this.shuffle.set(newShuffleState);
@@ -994,7 +1127,7 @@ class MusicStore {
       this._applyShuffleToQueue();
       
       // Turn OFF Spotify's shuffle since we're managing it ourselves
-      await this.spotifyApi.setShuffle(false, { device_id: this.selectedDeviceId });
+      await this.spotifyApi.setShuffle(false, { device_id: this.targetDeviceId });
       
       // Note: We don't update Spotify's queue mid-playback to avoid interrupting the current song
       // The queue order in our internal state is what matters for "up next" display and navigation
@@ -1029,7 +1162,7 @@ class MusicStore {
       // Ensure device is set
       await this.ensureMetroSpotifyDevice();
       
-      if (!this.selectedDeviceId) {
+      if (!this.targetDeviceId) {
         console.error('Cannot cycle repeat: No device selected');
         this.isCyclingRepeat = false;
         return;
@@ -1051,13 +1184,13 @@ class MusicStore {
         spotifyRepeatState = 'off';
       }
       
-      console.log('🔄 Cycling repeat:', { from: currentRepeat, to: nextRepeat, spotifyState: spotifyRepeatState, deviceId: this.selectedDeviceId });
+      console.log('🔄 Cycling repeat:', { from: currentRepeat, to: nextRepeat, spotifyState: spotifyRepeatState, deviceId: this.targetDeviceId });
       
       // Optimistically update UI immediately
       this.repeat.set(nextRepeat);
       
       // Spotify API: setRepeat(state, options) where state is 'off', 'track', or 'context'
-      await this.spotifyApi.setRepeat(spotifyRepeatState, { device_id: this.selectedDeviceId });
+      await this.spotifyApi.setRepeat(spotifyRepeatState, { device_id: this.targetDeviceId });
       
       console.log('✅ Repeat cycled successfully');
       
@@ -1084,3 +1217,5 @@ export const currentIndex = musicStore.currentIndex;
 export const isBuffering = musicStore.isBuffering;
 export const shuffle = musicStore.shuffle;
 export const repeat = musicStore.repeat;
+export const outputDevice = musicStore.outputDevice;
+export const outputDevices = musicStore.outputDevices;

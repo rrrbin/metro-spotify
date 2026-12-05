@@ -31,6 +31,10 @@ async function initCapacitor() {
     
     // Handle back button
     CapacitorApp.addListener('backButton', ({ canGoBack }) => {
+      // Let an open overlay (e.g. the device picker) handle back first
+      if (typeof window.metroOverlayBack === 'function' && window.metroOverlayBack()) {
+        return;
+      }
       if (!canGoBack) {
         CapacitorApp.exitApp();
       } else {

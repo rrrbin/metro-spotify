@@ -1,5 +1,6 @@
 <script>
   import Icon from "@iconify/svelte";
+  import DeviceButton from "./DeviceButton.svelte";
   import { router } from "../lib/router.js";
 
   export let nowPlayingTrack = null;
@@ -287,24 +288,27 @@
             </button>
           </div>
           
-          <!-- Bottom: Queue Button -->
-          <button
-            class="flex items-center justify-center transition-colors"
-            class:tapped={tappedControlId === "queue"}
-            on:click={() => {
-              handleControlTap("queue");
-              router.goto("/play-queue");
-            }}
-            on:touchstart={() => handleControlTap("queue")}
-            title="Play Queue"
-          >
-            <Icon
-              icon="ic:baseline-list"
-              width="24"
-              height="24"
-              class="text-white"
-            />
-          </button>
+          <!-- Bottom: Queue and Device Buttons -->
+          <div class="flex flex-col gap-6">
+            <button
+              class="flex items-center justify-center transition-colors"
+              class:tapped={tappedControlId === "queue"}
+              on:click={() => {
+                handleControlTap("queue");
+                router.goto("/play-queue");
+              }}
+              on:touchstart={() => handleControlTap("queue")}
+              title="Play Queue"
+            >
+              <Icon
+                icon="ic:baseline-list"
+                width="24"
+                height="24"
+                class="text-white"
+              />
+            </button>
+            <DeviceButton />
+          </div>
         </div>
       </div>
 
