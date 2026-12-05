@@ -1,12 +1,14 @@
 <script>
   import Icon from "@iconify/svelte";
   import DeviceButton from "./DeviceButton.svelte";
+  import SeekBar from "./SeekBar.svelte";
   import { router } from "../lib/router.js";
 
   export let nowPlayingTrack = null;
   export let currentTime = 0;
   export let duration = 0;
   export let seekValue = 0;
+  let dragTime = null; // position being previewed while scrubbing
   export let isPlayingState = false;
   export let onPlayPrevious = () => {};
   export let onPlayNext = () => {};
@@ -314,14 +316,9 @@
 
       <!-- Seek Bar -->
       <div class="flex flex-col gap-2 w-full max-w-[60%]">
-        <div class="relative w-full h-2 bg-gray-200">
-          <div
-            class="absolute top-0 left-0 h-full bg-green-600 transition-all duration-100 ease-in-out"
-            style="width: {seekValue}%"
-          ></div>
-        </div>
+        <SeekBar {currentTime} {duration} {seekValue} bind:dragTime />
         <div class="flex justify-between text-xs text-gray-500">
-          <span>{formatTime(currentTime)}</span>
+          <span>{formatTime(dragTime ?? currentTime)}</span>
           <span>{formatTime(duration)}</span>
         </div>
       </div>

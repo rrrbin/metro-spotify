@@ -19,6 +19,7 @@ class MusicStore {
     this.outputDevice = writable(null); // {id, name, type} of the external device, or null
     this.outputDevices = writable([]); // devices listed in the picker
     this.deviceSyncPausedUntil = 0;
+    this.seekPausedUntil = 0; // ignore polled progress right after a seek
     this.serviceType = writable(null);
     this.userNavigatedAway = false; // Flag to prevent polling from restoring track
     this.isBuffering = writable(false); // Flag to track when track is loading/buffering
@@ -903,19 +904,22 @@ class MusicStore {
         }
         
         // Update progress directly from API
-        const currentTime = state.progress_ms / 1000;
-        const duration = state.item.duration_ms / 1000;
+        // Right after a seek the API can still report the old position
+        if (Date.now() >= this.seekPausedUntil) {
+          const currentTime = state.progress_ms / 1000;
+          const duration = state.item.duration_ms / 1000;
         
-        // Store for interpolation
-        this.lastApiTime = currentTime;
-        this.lastApiTimestamp = Date.now();
+          // Store for interpolation
+          this.lastApiTime = currentTime;
+          this.lastApiTimestamp = Date.now();
         
-        const progress = {
-          currentTime: currentTime,
-          duration: duration,
-          seekValue: (currentTime / duration) * 100
-        };
-        this.playbackProgress.set(progress);
+          const progress = {
+            currentTime: currentTime,
+            duration: duration,
+            seekValue: (currentTime / duration) * 100
+          };
+          this.playbackProgress.set(progress);
+        }
         
         // Don't read shuffle state from API - we manage it ourselves
         // Shuffle state is stored in localStorage and managed internally
@@ -1098,6 +1102,37 @@ class MusicStore {
     this.repeat.subscribe(value => state.repeat = value)();
     
     return state;
+  }
+
+  // Jump to a position (seconds) in the current track, on whichever device plays.
+  async seekTo(seconds) {
+    if (!this.spotifyApi) return;
+    const { duration } = this.getCurrentState().playbackProgress;
+    if (!duration) return;
+
+    const position = Math.max(0, Math.min(seconds, Math.max(duration - 1, 0)));
+
+    // Show the new position straight away and keep it for the next polls
+    this.seekPausedUntil = Date.now() + 2000;
+    this.lastApiTime = position;
+    this.lastApiTimestamp = Date.now();
+    this.playbackProgress.set({
+      currentTime: position,
+      duration,
+      seekValue: (position / duration) * 100
+    });
+
+    try {
+      await this.spotifyApi.seek(Math.round(position * 1000), { device_id: this.targetDeviceId });
+    } catch (error) {
+      console.error('Error seeking:', error);
+      this.seekPausedUntil = 0;
+    }
+
+    // Pick up the real position shortly after
+    setTimeout(() => {
+      this.updateCurrentTrack().catch(() => {});
+    }, 2200);
   }
 
   async toggleShuffle() {
